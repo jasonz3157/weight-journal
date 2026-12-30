@@ -19,6 +19,7 @@ import java.time.LocalDate
 class JournalSyncTest {
     private val firstDay = "2026-11-22"
     private val secondDay = "2026-11-23"
+    private val nutstore = DavSettings.validate("https://dav.jianguoyun.com/dav/", "user", "fixture")
     private val sample = """
         {"version":1,"entries":{
           "height":{"value":175,"clock":1795472400000,"id":"height-device"},
@@ -77,7 +78,141 @@ class JournalSyncTest {
         assertTrue(requests.all { it.url.encodedPath == "/%E4%BD%93%E9%87%8D/weight-journal.json" })
     }
 
-    @Test fun nutstoreReadsAndWritesDirectlyAndMergesAfterLocking() {
+    @Test fun nutstoreCreatesMissingFileConditionallyWithoutLocking() {
+        val local = Journal().set(firstDay, 68.4, now = 8)
+        val client = scriptedClient { request ->
+            when (request.method) {
+                "GET" -> reply(request, 404)
+                "PUT" -> {
+                    assertEquals("*", request.header("If-None-Match"))
+                    reply(request, 201)
+                }
+                else -> error("Unexpected request: ${request.method}")
+            }
+        }
+        assertEquals(local, client.exchange(nutstore) { local })
+    }
+
+    @Test fun nutstoreChecksForAnEtagBeforeRequestingALock() {
+        val local = Journal().set(firstDay, 68.4, now = 8)
+        val newer = Journal().set(secondDay, 69.0, now = 10)
+        val methods = mutableListOf<String>()
+        val client = scriptedClient { request ->
+            methods += request.method
+            when (request.method) {
+                "GET" -> if (methods.size == 1) reply(request, 200, Journal().toJson()) else {
+                    assertEquals("rev-2", request.header("If-Match"))
+                    reply(request, 200, newer.toJson(), "ETag" to "rev-2")
+                }
+                "HEAD" -> reply(request, 200, "", "ETag" to "rev-2")
+                "PUT" -> {
+                    assertEquals("rev-2", request.header("If-Match"))
+                    assertEquals(newer.merge(local), Journal.parse(Buffer().also { request.body!!.writeTo(it) }.readUtf8()))
+                    reply(request, 204)
+                }
+                else -> error("Unexpected request: ${request.method}")
+            }
+        }
+        assertEquals(newer.merge(local), client.exchange(nutstore) { local })
+        assertEquals(listOf("GET", "HEAD", "GET", "PUT"), methods)
+    }
+
+    @Test fun nutstoreRechecksBothJournalsAfterALockedWrite() {
+        var local = Journal().set(firstDay, 68.4, now = 8)
+        val newer = Journal().set(secondDay, 69.0, now = 10)
+        val methods = mutableListOf<String>()
+        val client = scriptedClient { request ->
+            methods += request.method
+            when (methods.size) {
+                1 -> reply(request, 200, Journal().toJson(), "ETag" to "rev-1")
+                2 -> {
+                    assertEquals("rev-1", request.header("If-Match"))
+                    local = local.set(HEIGHT_KEY, 175.0, now = 11)
+                    reply(request, 423)
+                }
+                3 -> reply(request, 200, newer.toJson(), "ETag" to "rev-2")
+                4 -> {
+                    assertEquals("rev-2", request.header("If-Match"))
+                    assertEquals(newer.merge(local), Journal.parse(Buffer().also { request.body!!.writeTo(it) }.readUtf8()))
+                    reply(request, 204)
+                }
+                else -> error("Unexpected request")
+            }
+        }
+        val result = client.exchange(nutstore) { local }
+        assertEquals(newer.merge(local), result)
+        assertEquals(listOf("GET", "PUT", "GET", "PUT"), methods)
+    }
+
+    @Test fun nutstoreRetriesLockedReadsWithoutWriting() {
+        val remote = Journal.parse(sample)
+        var reads = 0
+        val client = scriptedClient { request ->
+            assertEquals("GET", request.method)
+            if (++reads == 1) reply(request, 423) else reply(request, 200, remote.toJson())
+        }
+        assertEquals(remote, client.exchange(nutstore) { Journal() })
+        assertEquals(2, reads)
+    }
+
+    @Test fun nutstoreBacksOffAndNeverUsesAnotherClientsLock() {
+        val local = Journal().set(firstDay, 68.4, now = 8)
+        val pauses = mutableListOf<Long>()
+        val methods = mutableListOf<String>()
+        val client = scriptedClient(pause = { pauses += it }) { request ->
+            methods += request.method
+            when (request.method) {
+                "GET" -> reply(request, 200, Journal().toJson(), "ETag" to "rev-1")
+                "PUT" -> {
+                    assertEquals("rev-1", request.header("If-Match"))
+                    reply(request, 423)
+                }
+                "LOCK" -> reply(request, 423, "", "Lock-Token" to "<opaquelocktoken:other>")
+                else -> error("Unexpected request: ${request.method}")
+            }
+        }
+        val error = assertThrows(DavException::class.java) { client.exchange(nutstore) { local } }
+        assertTrue(error.message!!.contains("LOCK 423"))
+        assertEquals(listOf(500L, 1000L, 2000L), pauses)
+        assertEquals(listOf("GET", "PUT", "GET", "LOCK", "GET", "LOCK", "GET", "LOCK"), methods)
+    }
+
+    @Test fun nutstoreRetriesUnlockWithItsOwnTokenEvenWhenUploadFails() {
+        val token = "<opaquelocktoken:ours>"
+        val local = Journal().set(firstDay, 68.4, now = 8)
+        var unlocks = 0
+        val client = scriptedClient { request ->
+            when (request.method) {
+                "GET" -> reply(request, 200, Journal().toJson())
+                "HEAD", "PROPFIND" -> reply(request, 405)
+                "LOCK" -> reply(request, 200, "", "Lock-Token" to token)
+                "PUT" -> reply(request, 403)
+                "UNLOCK" -> {
+                    assertEquals(token, request.header("Lock-Token"))
+                    reply(request, if (++unlocks == 1) 503 else 204)
+                }
+                else -> error("Unexpected request")
+            }
+        }
+        val error = assertThrows(DavException::class.java) { client.exchange(nutstore) { local } }
+        assertTrue(error.message!!.contains("403"))
+        assertEquals(2, unlocks)
+    }
+
+    @Test fun genericWebDavDoesNotTryToAcquireALockOn423() {
+        val settings = DavSettings.validate("https://dav.example.test/weights.json", "user", "fixture")
+        val local = Journal().set(firstDay, 68.4, now = 8)
+        val methods = mutableListOf<String>()
+        val client = scriptedClient { request ->
+            methods += request.method
+            if (request.method == "GET") reply(request, 200, Journal().toJson(), "ETag" to "\"v1\"")
+            else reply(request, 423)
+        }
+        assertThrows(DavException::class.java) { client.exchange(settings) { local } }
+        assertEquals(listOf("GET", "PUT"), methods)
+    }
+
+    @Test fun nutstoreLocksAnUnchangedVersionAfter423AndMergesAgainUnderTheLock() {
         val local = Journal().set(firstDay, 68.4, now = 8)
         val changedRemote = Journal().set(secondDay, 69.0, now = 10)
         val token = "<opaquelocktoken:fixture>"
@@ -89,28 +224,34 @@ class JournalSyncTest {
             assertNull(request.header("X-WebDAV-Authorization"))
             assertTrue(request.header("Authorization")!!.startsWith("Basic "))
             when (methods.size) {
-                1 -> reply(request, 200, Journal().toJson())
+                1, 3 -> reply(request, 200, Journal().toJson(), "ETag" to "rev-1")
                 2 -> {
+                    assertEquals("rev-1", request.header("If-Match"))
+                    reply(request, 423)
+                }
+                4 -> {
                     assertEquals("0", request.header("Depth"))
                     reply(request, 200, "", "Lock-Token" to token)
                 }
-                3 -> reply(request, 200, changedRemote.toJson())
-                4 -> {
+                5 -> {
+                    assertEquals("($token)", request.header("If"))
+                    reply(request, 200, changedRemote.toJson())
+                }
+                6 -> {
                     assertEquals("($token)", request.header("If"))
                     val body = Buffer().also { request.body!!.writeTo(it) }.readUtf8()
                     assertEquals(changedRemote.merge(local), Journal.parse(body))
                     reply(request, 204)
                 }
-                5 -> {
+                7 -> {
                     assertEquals(token, request.header("Lock-Token"))
                     reply(request, 204)
                 }
                 else -> error("Unexpected request")
             }
         }
-        val settings = DavSettings.validate("https://dav.jianguoyun.com/dav/", "user", "fixture")
-        assertEquals(changedRemote.merge(local), client.exchange(settings) { local })
-        assertEquals(listOf("GET", "LOCK", "GET", "PUT", "UNLOCK"), methods)
+        assertEquals(changedRemote.merge(local), client.exchange(nutstore) { local })
+        assertEquals(listOf("GET", "PUT", "GET", "LOCK", "GET", "PUT", "UNLOCK"), methods)
     }
 
     @Test fun nutstoreDownloadsWithoutLockWhenThereAreNoLocalChanges() {
@@ -135,6 +276,10 @@ class JournalSyncTest {
                 "GET" -> reply(request, 404)
                 "LOCK" -> reply(request, 201, "", "Lock-Token" to token)
                 "PUT" -> {
+                    if (methods.size == 2) {
+                        assertEquals("*", request.header("If-None-Match"))
+                        return@scriptedClient reply(request, 423)
+                    }
                     assertEquals("($token)", request.header("If"))
                     val body = Buffer().also { request.body!!.writeTo(it) }.readUtf8()
                     assertEquals(local, Journal.parse(body))
@@ -144,9 +289,8 @@ class JournalSyncTest {
                 else -> error("Unexpected request")
             }
         }
-        val settings = DavSettings.validate("https://dav.jianguoyun.com/dav/", "user", "fixture")
-        assertEquals(local, client.exchange(settings) { local })
-        assertEquals(listOf("GET", "LOCK", "PUT", "UNLOCK"), methods)
+        assertEquals(local, client.exchange(nutstore) { local })
+        assertEquals(listOf("GET", "PUT", "GET", "LOCK", "PUT", "UNLOCK"), methods)
     }
 
     @Test fun nutstoreCanRetryAfterAFileWasCreatedButItsFirstUploadFailed() {
@@ -157,6 +301,7 @@ class JournalSyncTest {
             methods += request.method
             when (request.method) {
                 "GET" -> reply(request, 200, "")
+                "HEAD", "PROPFIND" -> reply(request, 405)
                 "LOCK" -> reply(request, 200, "", "Lock-Token" to token)
                 "PUT" -> {
                     assertEquals("($token)", request.header("If"))
@@ -168,9 +313,8 @@ class JournalSyncTest {
                 else -> error("Unexpected request")
             }
         }
-        val settings = DavSettings.validate("https://dav.jianguoyun.com/dav/", "user", "fixture")
-        assertEquals(local, client.exchange(settings) { local })
-        assertEquals(listOf("GET", "LOCK", "GET", "PUT", "UNLOCK"), methods)
+        assertEquals(local, client.exchange(nutstore) { local })
+        assertEquals(listOf("GET", "HEAD", "PROPFIND", "LOCK", "GET", "PUT", "UNLOCK"), methods)
     }
 
     @Test fun nutstoreAcceptsTheLockTokenFromTheDavResponseBody() {
@@ -191,6 +335,7 @@ class JournalSyncTest {
             methods += request.method
             when (request.method) {
                 "GET" -> reply(request, 200, Journal().toJson())
+                "HEAD", "PROPFIND" -> reply(request, 405)
                 "LOCK" -> reply(request, 200, lockBody)
                 "PUT" -> {
                     assertEquals("($token)", request.header("If"))
@@ -203,9 +348,8 @@ class JournalSyncTest {
                 else -> error("Unexpected request")
             }
         }
-        val settings = DavSettings.validate("https://dav.jianguoyun.com/dav/", "user", "fixture")
-        assertEquals(value, client.exchange(settings) { value })
-        assertEquals(listOf("GET", "LOCK", "GET", "PUT", "UNLOCK"), methods)
+        assertEquals(value, client.exchange(nutstore) { value })
+        assertEquals(listOf("GET", "HEAD", "PROPFIND", "LOCK", "GET", "PUT", "UNLOCK"), methods)
     }
 
     @Test fun nutstoreUsesItsUnquotedEtagAndRetriesIfTheRemoteFileChanges() {
@@ -230,8 +374,7 @@ class JournalSyncTest {
                 else -> error("Unexpected request")
             }
         }
-        val settings = DavSettings.validate("https://dav.jianguoyun.com/dav/", "user", "fixture")
-        assertEquals(changedRemote.merge(value), client.exchange(settings) { value })
+        assertEquals(changedRemote.merge(value), client.exchange(nutstore) { value })
         assertEquals(listOf("GET", "PUT", "GET", "PUT"), methods)
     }
 
@@ -258,20 +401,19 @@ class JournalSyncTest {
         val client = scriptedClient { request ->
             requests += request.method
             when (requests.size) {
-                1, 3 -> reply(request, 200, Journal().toJson())
-                2 -> reply(request, 200)
-                4 -> reply(request, 405)
-                5 -> {
+                1 -> reply(request, 200, Journal().toJson())
+                2 -> reply(request, 405)
+                3 -> {
                     assertEquals("0", request.header("Depth"))
                     reply(request, 207, properties)
                 }
-                6 -> {
+                4 -> {
                     assertEquals("rev-1", request.header("If-Match"))
                     reply(request, 200, Journal().toJson())
                 }
-                7 -> reply(request, 200, "", "ETag" to "rev-2")
-                8 -> reply(request, 200, newer.toJson(), "ETag" to "rev-2")
-                9 -> {
+                5 -> reply(request, 200, "", "ETag" to "rev-2")
+                6 -> reply(request, 200, newer.toJson(), "ETag" to "rev-2")
+                7 -> {
                     assertEquals("rev-2", request.header("If-Match"))
                     val body = Buffer().also { request.body!!.writeTo(it) }.readUtf8()
                     assertEquals(newer.merge(local), Journal.parse(body))
@@ -280,9 +422,8 @@ class JournalSyncTest {
                 else -> error("Unexpected request")
             }
         }
-        val settings = DavSettings.validate("https://dav.jianguoyun.com/dav/", "user", "fixture")
-        assertEquals(newer.merge(local), client.exchange(settings) { local })
-        assertEquals(listOf("GET", "LOCK", "GET", "HEAD", "PROPFIND", "GET", "HEAD", "GET", "PUT"), requests)
+        assertEquals(newer.merge(local), client.exchange(nutstore) { local })
+        assertEquals(listOf("GET", "HEAD", "PROPFIND", "GET", "HEAD", "GET", "PUT"), requests)
     }
 
     @Test fun nutstoreNeverOverwritesWithoutALockOrAnEtag() {
@@ -293,9 +434,9 @@ class JournalSyncTest {
             val body = if (request.method == "GET") Journal().toJson() else ""
             reply(request, 200, body)
         }
-        val settings = DavSettings.validate("https://dav.jianguoyun.com/dav/", "user", "fixture")
-        assertThrows(IOException::class.java) { client.exchange(settings) { local } }
-        assertEquals(listOf("GET", "LOCK", "GET", "HEAD", "PROPFIND"), methods)
+        val error = assertThrows(DavException::class.java) { client.exchange(nutstore) { local } }
+        assertTrue(error.message!!.contains("锁令牌"))
+        assertEquals(listOf("GET", "HEAD", "PROPFIND", "LOCK"), methods)
     }
 
     @Test fun malformedRemoteAndWeakEtagsNeverCauseOverwrite() {
@@ -312,8 +453,8 @@ class JournalSyncTest {
         }
     }
 
-    private fun scriptedClient(handler: (Request) -> Response) =
-        WebDavClient(OkHttpClient.Builder().addInterceptor { chain -> handler(chain.request()) }.build())
+    private fun scriptedClient(pause: (Long) -> Unit = {}, handler: (Request) -> Response) =
+        WebDavClient(OkHttpClient.Builder().addInterceptor { chain -> handler(chain.request()) }.build(), pause)
 
     private fun reply(request: Request, code: Int, body: String = "", vararg headers: Pair<String, String>): Response =
         Response.Builder().request(request).message("fixture").protocol(Protocol.HTTP_1_1)

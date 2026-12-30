@@ -13,6 +13,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 private const val SYNC_FILE = "weight-journal.json"
+private const val MAX_SYNC_ATTEMPTS = 4
 private val strongEtag = Regex("\"[\\x21\\x23-\\x7E]*\"")
 private val nutstoreBareEtag = Regex("[A-Za-z0-9_+.:=/\\-]+")
 private val json = "application/json".toMediaType()
@@ -58,7 +59,12 @@ internal class DavException(message: String, cause: Throwable? = null) : IOExcep
 
 private data class FileLock(val token: String, val created: Boolean)
 private data class DavSnapshot(val journal: Journal?, val exists: Boolean, val etag: String?)
-private class LockUnavailable : IOException()
+private class FileLocked(request: Request) : IOException() {
+    val method = request.method
+    val rejectedVersion = if (method == "PUT") {
+        request.header("If-Match") ?: request.header("If-None-Match")
+    } else null
+}
 
 internal class WebDavClient(
     private val http: OkHttpClient = OkHttpClient.Builder()
@@ -66,56 +72,69 @@ internal class WebDavClient(
         .followRedirects(false)
         .followSslRedirects(false)
         .build(),
+    private val pause: (Long) -> Unit = Thread::sleep,
 ) {
     fun exchange(settings: DavSettings, local: () -> Journal): Journal {
         val request = Request.Builder().url(settings.fileUrl)
             .header("Cache-Control", "no-cache, no-store")
             .header("Authorization", Credentials.basic(settings.username, settings.password, Charsets.UTF_8))
             .build()
-        if (!settings.isNutstore) return exchangeWithEtag(request, local)
-        val initial = getSnapshot(request, nutstore = true)
-        val remote = initial.journal
-        if (remote != null && remote.merge(local()) === remote) return remote
-        if (initial.etag != null) return exchangeWithEtag(request, local, nutstore = true, initial = initial)
-        return try {
-            exchangeWithLock(request, local)
-        } catch (_: LockUnavailable) {
-            exchangeWithEtag(request, local, nutstore = true)
+        var rejectedVersion: String? = null
+        repeat(MAX_SYNC_ATTEMPTS) { attempt ->
+            try {
+                exchangeOnce(request, local, settings.isNutstore, rejectedVersion)?.let { return it }
+                rejectedVersion = null
+            } catch (locked: FileLocked) {
+                if (!settings.isNutstore) throw DavException("WebDAV 同步文件已锁定，请稍后重试。")
+                if (attempt == MAX_SYNC_ATTEMPTS - 1) {
+                    throw DavException("坚果云同步文件仍被锁定（${locked.method} 423）。本地记录已保留，请暂停其他设备的同步，稍后再试。")
+                }
+                if (locked.rejectedVersion != null) rejectedVersion = locked.rejectedVersion
+                pause(500L shl attempt)
+            }
         }
+        throw DavException("同步文件正在被其他设备更新，请稍后重试。")
     }
 
-    private fun exchangeWithEtag(
+    // 返回 null 表示版本已改变，下一轮必须重新读取并合并两端的记录。
+    private fun exchangeOnce(
         request: Request,
         local: () -> Journal,
-        nutstore: Boolean = false,
-        initial: DavSnapshot? = null,
-    ): Journal {
-        repeat(4) { attempt ->
-            var snapshot = initial.takeIf { attempt == 0 } ?: getSnapshot(request, nutstore)
-            var remote = snapshot.journal ?: Journal()
-            var merged = remote.merge(local())
-            if (snapshot.journal != null && merged === remote) return remote
+        nutstore: Boolean,
+        rejectedVersion: String?,
+    ): Journal? {
+        var snapshot = getSnapshot(request, nutstore)
+        var remote = snapshot.journal ?: Journal()
+        var merged = remote.merge(local())
+        if (snapshot.journal != null && merged === remote) return remote
 
-            if (snapshot.exists && snapshot.etag == null && nutstore) {
-                snapshot = getSnapshotWithDiscoveredEtag(request) ?: return@repeat
+        // 坚果云的 GET 可能不带 ETag。先查询版本，避免先加锁再尝试不带锁令牌的写入。
+        if (nutstore && snapshot.exists && snapshot.etag == null) {
+            val etag = discoverEtag(request)
+            if (etag != null) {
+                snapshot = getSnapshotWithDiscoveredEtag(request, etag) ?: return null
                 remote = snapshot.journal ?: Journal()
                 merged = remote.merge(local())
                 if (snapshot.journal != null && merged === remote) return remote
             }
-
-            val (name, value) = when {
-                !snapshot.exists -> "If-None-Match" to "*"
-                else -> "If-Match" to (snapshot.etag
-                    ?: throw DavException("WebDAV 服务器需提供强 ETag 才能安全写入。"))
-            }
-            val put = request.newBuilder().header(name, value)
-                .put(merged.toJson().toRequestBody(json)).build()
-            http.newCall(put).execute().use { response ->
-                if (response.isSuccessful) return merged
-                if (response.code != 412) throw responseError(response)
-            }
         }
-        throw DavException("同步文件正在被其他设备更新，请稍后重试。")
+
+        val version = if (snapshot.exists) snapshot.etag else "*"
+        // 仅在无法校验版本，或同一版本的条件写入被拒绝时申请独占锁。
+        if (nutstore && (version == null || version == rejectedVersion)) {
+            val lock = acquireLock(request)
+            if (lock != null) return exchangeWithLock(request, local, lock)
+            if (version == null) throw DavException("坚果云未提供可用于安全写入的文件锁或 ETag。本地记录已保留。")
+        }
+        val condition = if (snapshot.exists) "If-Match" else "If-None-Match"
+        val put = request.newBuilder()
+            .header(condition, version ?: throw DavException("WebDAV 服务器需提供强 ETag 才能安全写入。"))
+            .put(merged.toJson().toRequestBody(json)).build()
+        http.newCall(put).execute().use { response ->
+            if (response.isSuccessful) return merged
+            if (response.code == 412) return null
+            throw responseError(response)
+        }
     }
 
     private fun getSnapshot(request: Request, nutstore: Boolean): DavSnapshot =
@@ -128,9 +147,7 @@ internal class WebDavClient(
             etag = if (code == 404) null else usableEtag(header("ETag"), nutstore),
         )
 
-    private fun getSnapshotWithDiscoveredEtag(request: Request): DavSnapshot? {
-        val etag = discoverEtag(request)
-            ?: throw DavException("坚果云未提供可用于安全写入的文件锁或 ETag。本地记录已保留。")
+    private fun getSnapshotWithDiscoveredEtag(request: Request, etag: String): DavSnapshot? {
         val conditionalRead = request.newBuilder().header("If-Match", etag).build()
         val snapshot = http.newCall(conditionalRead).execute().use { response ->
             if (response.code == 404 || response.code == 412) null else response.versionedSnapshot(nutstore = true)
@@ -147,6 +164,7 @@ internal class WebDavClient(
         }
         val propfind = request.newBuilder().header("Depth", "0").method("PROPFIND", etagProperty).build()
         return http.newCall(propfind).execute().use { response ->
+            if (!response.isSuccessful && response.code !in setOf(403, 404, 405, 501)) throw responseError(response)
             if (response.code == 207) usableEtag(response.readDavPropertyEtag(), nutstore = true) else null
         }
     }
@@ -159,54 +177,56 @@ internal class WebDavClient(
         }
     }
 
-    private fun exchangeWithLock(request: Request, local: () -> Journal): Journal {
+    private fun exchangeWithLock(request: Request, local: () -> Journal, lock: FileLock): Journal? {
+        try {
+            val guarded = request.newBuilder().header("If", "(${lock.token})").build()
+            val snapshot = if (lock.created) null else http.newCall(guarded).execute().use { response ->
+                if (response.code == 404 || response.code == 412) return null
+                readSnapshot(response, allowEmpty = true)
+            }
+            val remote = snapshot ?: Journal()
+            val merged = remote.merge(local())
+            if (snapshot != null && merged === remote) return remote
+
+            val put = guarded.newBuilder().put(merged.toJson().toRequestBody(json)).build()
+            http.newCall(put).execute().use { response ->
+                if (response.isSuccessful) return merged
+                if (response.code == 412) return null
+                throw responseError(response)
+            }
+        } finally {
+            releaseLock(request, lock.token)
+        }
+    }
+
+    private fun acquireLock(request: Request): FileLock? {
         val lockRequest = request.newBuilder()
             .header("Depth", "0")
             .header("Timeout", "Second-60")
             .method("LOCK", lockBody)
             .build()
-
-        repeat(4) { attempt ->
-            val lock = acquireLock(lockRequest)
-            if (lock != null) {
-                try {
-                    val snapshot = if (lock.created) null else http.newCall(request).execute().use { response ->
-                        if (response.code == 404) throw DavException("锁定后的同步文件找不到，请重新同步。")
-                        readSnapshot(response, allowEmpty = true)
-                    }
-                    val remote = snapshot ?: Journal()
-                    val merged = remote.merge(local())
-                    if (snapshot != null && merged === remote) return remote
-
-                    val put = request.newBuilder().header("If", "(${lock.token})")
-                        .put(merged.toJson().toRequestBody(json)).build()
-                    http.newCall(put).execute().use { response ->
-                        if (response.isSuccessful) return merged
-                        if (response.code != 412 && response.code != 423) throw responseError(response)
-                    }
-                } finally {
-                    releaseLock(request, lock.token)
-                }
-            }
-            if (attempt < 3) Thread.sleep(200L * (attempt + 1))
+        return http.newCall(lockRequest).execute().use { response ->
+            if (response.code == 405 || response.code == 501) return null
+            if (response.code != 200 && response.code != 201) throw responseError(response)
+            // LOCK 已成功，未拿到令牌时不能假定没有锁并继续 PUT。
+            val token = response.readDavLockToken()
+                ?: throw DavException("坚果云已加锁但未返回有效的锁令牌。本地记录已保留，请等待锁过期后重试。")
+            FileLock(token, response.code == 201)
         }
-        throw DavException("坚果云同步文件正在被其他设备更新，请稍后重试。")
-    }
-
-    private fun acquireLock(request: Request): FileLock? = http.newCall(request).execute().use { response ->
-        if (response.code == 423) return@use null
-        if (response.code == 405 || response.code == 501) throw LockUnavailable()
-        if (response.code != 200 && response.code != 201) throw responseError(response)
-        val token = response.readDavLockToken() ?: throw LockUnavailable()
-        FileLock(token, created = response.code == 201)
     }
 
     private fun releaseLock(request: Request, token: String) {
         val unlock = request.newBuilder().header("Lock-Token", token).method("UNLOCK", null).build()
-        try {
-            http.newCall(unlock).execute().close()
-        } catch (_: IOException) {
-            // 连接中断时, 服务器会在文件锁超时后释放它.
+        // 仅用本次 LOCK 返回的令牌重试一次，解锁失败不应覆盖原始的读写结果。
+        repeat(2) { attempt ->
+            try {
+                http.newCall(unlock).execute().use { response ->
+                    if (response.code !in setOf(423, 500, 502, 503, 504)) return
+                }
+            } catch (_: IOException) {
+                // 网络持续中断时由服务器在锁超时后释放。
+            }
+            if (attempt == 0) pause(250L)
         }
     }
 
@@ -226,7 +246,7 @@ internal class WebDavClient(
         }
     }
 
-    private fun responseError(response: Response): DavException {
+    private fun responseError(response: Response): IOException {
         val action = when (response.request.method) {
             "GET" -> "读取文件"
             "PUT" -> "写入文件"
@@ -240,7 +260,7 @@ internal class WebDavClient(
             404, 409 -> "找不到 WebDAV 目录或文件，请检查地址。"
             405, 501 -> "WebDAV 服务器不支持${action}（HTTP ${response.code}）。"
             413 -> "同步文件超出了服务器允许的大小。"
-            423 -> "WebDAV 同步文件已锁定，请稍后重试。"
+            423 -> return FileLocked(response.request)
             429 -> "WebDAV 请求过于频繁，请稍后重试。"
             507 -> "WebDAV 存储空间不足。"
             else -> "WebDAV ${action}失败（HTTP ${response.code}）。"
